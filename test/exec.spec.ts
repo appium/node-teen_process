@@ -34,6 +34,28 @@ describe('exec', function () {
       assert.strictEqual(stdout, '');
     });
 
+    it('uses pipes when stdio is explicitly undefined', async function () {
+      const {stdout} = await exec(process.execPath, echo, {input: 'text', stdio: undefined, timeout: 10000});
+      assert.strictEqual(stdout, 'text');
+    });
+
+    it('preserves ENOENT when spawning with input and a missing working directory', async function () {
+      await assert.rejects(exec(process.execPath, echo, {input: 'text', cwd: path.join(__dirname, 'missing-cwd')}), {
+        code: 'ENOENT',
+        message: /working directory/,
+      });
+    });
+
+    it('times out while input is still pending', async function () {
+      await assert.rejects(
+        exec(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+          input: Buffer.alloc(4 * 1024 * 1024),
+          timeout: 100,
+        }),
+        {code: null, message: /timed out/},
+      );
+    });
+
     it('rejects incompatible stdin configurations before spawning', async function () {
       await assert.rejects(exec('doesnoteexist', [], {input: 'x', stdio: 'inherit'}), /pipe for stdin/);
       await assert.rejects(exec('doesnoteexist', [], {input: 'x', stdio: ['ignore']}), /pipe for stdin/);

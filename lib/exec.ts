@@ -52,7 +52,7 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     cwd: undefined,
     env: process.env,
     ignoreOutput: false,
-    stdio: 'inherit',
+    stdio: originalOpts?.input === undefined ? 'inherit' : 'pipe',
     isBuffer: false,
     shell: undefined,
     logger: undefined,
@@ -80,13 +80,8 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     const stderrBuffer = new CircularBuffer(opts.maxStderrBufferSize);
     let timer: NodeJS.Timeout | null = null;
 
-    proc.on('error', async (err: NodeJS.ErrnoException) => {
-      let error = err;
-      if (error.code === 'ENOENT') {
-        error = await formatEnoent(error, cmd, opts.cwd?.toString());
-      }
-      reject(error);
-    });
+    // Reject immediately so 'close' cannot win while we look up the working directory.
+    proc.on('error', reject);
 
     if (proc.stdin) {
       proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
@@ -185,6 +180,11 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     if (input !== undefined) {
       proc.stdin?.end(input);
     }
+  }).catch(async (err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') {
+      throw await formatEnoent(err, cmd, opts.cwd?.toString());
+    }
+    throw err;
   });
 }
 
