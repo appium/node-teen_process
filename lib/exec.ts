@@ -5,7 +5,7 @@ import {quote} from 'shell-quote';
 
 import {CircularBuffer, MAX_BUFFER_SIZE} from './circular-buffer.js';
 import {formatEnoent} from './helpers.js';
-import type {TeenProcessExecOptions, TeenProcessExecResult, BufferProp, ExecError, StreamName} from './types.js';
+import type {TeenProcessExecOptions, TeenProcessExecResult, BufferProp, StreamName} from './types.js';
 
 const STDIN_CLOSED_ERRORS = new Set(['EPIPE', 'EOF', 'ECONNRESET', 'ERR_STREAM_DESTROYED']);
 
@@ -21,6 +21,7 @@ const STDIN_CLOSED_ERRORS = new Set(['EPIPE', 'EOF', 'ECONNRESET', 'ERR_STREAM_D
  * @param originalOpts - Execution options including timeout, encoding, environment, etc.
  * @returns Promise resolving to an object with stdout, stderr, and exit code
  *
+ * @throws {TypeError} When input is neither a string nor a Buffer, or input is provided without a stdin pipe
  * @throws {ExecError} When the process exits with non-zero code or times out
  *
  * @example
@@ -69,88 +70,30 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     const proc = spawn(cmd, args, spawnOpts);
     const stdoutBuffer = new CircularBuffer(opts.maxStdoutBufferSize);
     const stderrBuffer = new CircularBuffer(opts.maxStderrBufferSize);
-    let timer: NodeJS.Timeout | null = null;
-
     // Reject immediately so 'close' cannot win while we look up the working directory.
     proc.on('error', reject);
+    attachOutput(proc, 'stdout', stdoutBuffer, opts, reject);
+    attachOutput(proc, 'stderr', stderrBuffer, opts, reject);
 
-    const handleStream = (streamType: StreamName, buffer: CircularBuffer) => {
-      const stream = proc[streamType];
-      if (!stream) {
-        return;
-      }
-
-      stream.on('error', (err: NodeJS.ErrnoException) => {
-        const capitalizedStreamType = streamType.charAt(0).toUpperCase() + streamType.slice(1).toLowerCase();
-        reject(new Error(`${capitalizedStreamType} '${err.syscall}' error: ${err.stack}`));
-      });
-
-      if (opts.ignoreOutput) {
-        // https://github.com/nodejs/node/issues/4236
-        stream.on('data', () => {});
-        return;
-      }
-
-      const logDebug = typeof opts.logger?.debug === 'function' ? opts.logger.debug.bind(opts.logger) : null;
-      // StringDecoder keeps multi-byte characters split across chunks intact in logs
-      const decoder = logDebug ? new StringDecoder(opts.encoding) : null;
-      stream.on('data', (chunk: Buffer) => {
-        buffer.add(chunk);
-        const text = decoder?.write(chunk);
-        if (text) {
-          logDebug?.(text);
-        }
-      });
-      if (decoder) {
-        stream.on('end', () => {
-          const rest = decoder.end();
-          if (rest) {
-            logDebug?.(rest);
-          }
-        });
-      }
-    };
-
-    handleStream('stdout', stdoutBuffer);
-    handleStream('stderr', stderrBuffer);
-
-    function getStdio<U extends boolean>(
-      wantBuffer: U,
-    ): U extends true ? {stdout: Buffer; stderr: Buffer} : {stdout: string; stderr: string} {
-      const stdout = wantBuffer ? stdoutBuffer.value() : stdoutBuffer.value().toString(opts.encoding);
-      const stderr = wantBuffer ? stderrBuffer.value() : stderrBuffer.value().toString(opts.encoding);
-      return {stdout, stderr} as U extends true ? {stdout: Buffer; stderr: Buffer} : {stdout: string; stderr: string};
+    function getStdio() {
+      return {
+        stdout: isBuffer ? stdoutBuffer.value() : stdoutBuffer.value().toString(opts.encoding),
+        stderr: isBuffer ? stderrBuffer.value() : stderrBuffer.value().toString(opts.encoding),
+      };
     }
 
+    const timer = startTimeout(proc, opts, () => {
+      reject(createExecError(`Command '${rep}' timed out after ${opts.timeout}ms`, getStdio(), null));
+    });
     proc.on('close', (code: number | null) => {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      const {stdout, stderr} = getStdio(isBuffer);
+      clearTimeout(timer);
+      const output = getStdio();
       if (code === 0) {
-        resolve({stdout, stderr, code} as TeenProcessExecResult<BufferProp<T>>);
+        resolve({...output, code} as TeenProcessExecResult<BufferProp<T>>);
       } else {
-        const err = Object.assign(new Error(`Command '${rep}' exited with code ${code}`), {
-          stdout,
-          stderr,
-          code,
-        }) as ExecError;
-        reject(err);
+        reject(createExecError(`Command '${rep}' exited with code ${code}`, output, code));
       }
     });
-
-    if (opts.timeout) {
-      timer = setTimeout(() => {
-        const {stdout, stderr} = getStdio(isBuffer);
-        const err = Object.assign(new Error(`Command '${rep}' timed out after ${opts.timeout}ms`), {
-          stdout,
-          stderr,
-          code: null,
-        }) as ExecError;
-        reject(err);
-        proc.kill(opts.killSignal ?? 'SIGTERM');
-      }, opts.timeout);
-    }
 
     handleStdin(proc.stdin, opts.input, reject);
   }).catch(async (err: NodeJS.ErrnoException) => {
@@ -167,6 +110,67 @@ function applyDefaults<T extends TeenProcessExecOptions>(defaults: TeenProcessEx
     Object.entries(normalizedOriginalOpts).filter(([, value]) => value !== undefined),
   ) as Partial<T>;
   return {...defaults, ...definedOriginalOpts} as T;
+}
+
+function attachOutput(
+  proc: ChildProcess,
+  streamType: StreamName,
+  buffer: CircularBuffer,
+  opts: TeenProcessExecOptions,
+  reject: (error: Error) => void,
+) {
+  const stream = proc[streamType];
+  if (!stream) {
+    return;
+  }
+
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    const capitalizedStreamType = streamType.charAt(0).toUpperCase() + streamType.slice(1).toLowerCase();
+    reject(new Error(`${capitalizedStreamType} '${err.syscall}' error: ${err.stack}`));
+  });
+
+  if (opts.ignoreOutput) {
+    // https://github.com/nodejs/node/issues/4236
+    stream.on('data', () => {});
+    return;
+  }
+
+  const logDebug = typeof opts.logger?.debug === 'function' ? opts.logger.debug.bind(opts.logger) : null;
+  // StringDecoder keeps multi-byte characters split across chunks intact in logs
+  const decoder = logDebug ? new StringDecoder(opts.encoding) : null;
+  stream.on('data', (chunk: Buffer) => {
+    buffer.add(chunk);
+    const text = decoder?.write(chunk);
+    if (text) {
+      logDebug?.(text);
+    }
+  });
+  if (decoder) {
+    stream.on('end', () => {
+      const rest = decoder.end();
+      if (rest) {
+        logDebug?.(rest);
+      }
+    });
+  }
+}
+
+function createExecError(
+  message: string,
+  output: {stdout: string | Buffer; stderr: string | Buffer},
+  code: number | null,
+) {
+  return Object.assign(new Error(message), output, {code});
+}
+
+function startTimeout(proc: ChildProcess, opts: TeenProcessExecOptions, onTimeout: () => void) {
+  if (!opts.timeout) {
+    return undefined;
+  }
+  return setTimeout(() => {
+    onTimeout();
+    proc.kill(opts.killSignal ?? 'SIGTERM');
+  }, opts.timeout);
 }
 
 function isStdinClosedError(err: NodeJS.ErrnoException): boolean {
