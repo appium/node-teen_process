@@ -1,3 +1,9 @@
+## [5.1.0](https://github.com/appium/node-teen_process/compare/v5.0.2...v5.1.0) (2026-12-28)
+
+### Features
+
+* support string and Buffer input in exec ([#500](https://github.com/appium/node-teen_process/issues/500)) ([744d738](https://github.com/appium/node-teen_process/commit/744d7385e48d42c77260f1b69bae7f7a5b380487))
+
 ## [5.0.2](https://github.com/appium/node-teen_process/compare/v5.0.1...v5.0.2) (2026-11-27)
 
 ### Miscellaneous Chores
