@@ -48,13 +48,24 @@ The `exec` function takes some options, with these defaults:
   killSignal: 'SIGTERM',
   encoding: 'utf8',
   ignoreOutput: false,
-  stdio: "inherit",
+  stdio: "pipe",
+  input: undefined,
   isBuffer: false,
   shell: undefined,
   logger: undefined,
   maxStdoutBufferSize: 100 * 1024 * 1024, // 100 MB
   maxStderrBufferSize: 100 * 1024 * 1024, // 100 MB
 }
+```
+
+Pass `input` to write a UTF-8 string or a `Buffer` to stdin and then close it.
+An empty string sends EOF immediately. Omit `stdio` or configure stdin as a pipe.
+If the child closes the pipe early, its exit status determines the result.
+
+```js
+const {stdout} = await exec('plutil', ['-convert', 'json', '-o', '-', '-'], {
+  input: plist,
+});
 ```
 
 Most of these are self-explanatory. `ignoreOutput` is useful if you have a very

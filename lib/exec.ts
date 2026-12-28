@@ -63,6 +63,16 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
   const opts = applyDefaults(defaults, originalOpts);
   const isBuffer = Boolean(opts.isBuffer);
   const spawnOpts = buildSpawnOptions(opts, originalOpts);
+  const {input} = opts;
+  if (input !== undefined) {
+    if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
+      throw new TypeError('input must be a string or Buffer');
+    }
+    const stdin = Array.isArray(spawnOpts.stdio) ? spawnOpts.stdio[0] : spawnOpts.stdio;
+    if (stdin != null && stdin !== 'pipe' && stdin !== 'overlapped') {
+      throw new TypeError('input requires a pipe for stdin');
+    }
+  }
 
   return await new Promise<TeenProcessExecResult<BufferProp<T>>>((resolve, reject) => {
     const proc = spawn(cmd, args, spawnOpts);
@@ -80,6 +90,16 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
 
     if (proc.stdin) {
       proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        // A child may close stdin early. Let 'close' report its exit status and stderr.
+        if (
+          input !== undefined &&
+          (err.code === 'EPIPE' ||
+            err.code === 'EOF' ||
+            err.code === 'ECONNRESET' ||
+            err.code === 'ERR_STREAM_DESTROYED')
+        ) {
+          return;
+        }
         reject(new Error(`Standard input '${err.syscall}' error: ${err.stack}`));
       });
     }
@@ -160,6 +180,10 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
         reject(err);
         proc.kill(opts.killSignal ?? 'SIGTERM');
       }, opts.timeout);
+    }
+
+    if (input !== undefined) {
+      proc.stdin?.end(input);
     }
   });
 }
