@@ -1,4 +1,4 @@
-import {spawn} from 'node:child_process';
+import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
 
 import {quote} from 'shell-quote';
@@ -6,6 +6,8 @@ import {quote} from 'shell-quote';
 import {CircularBuffer, MAX_BUFFER_SIZE} from './circular-buffer.js';
 import {formatEnoent} from './helpers.js';
 import type {TeenProcessExecOptions, TeenProcessExecResult, BufferProp, ExecError, StreamName} from './types.js';
+
+const STDIN_CLOSED_ERRORS = new Set(['EPIPE', 'EOF', 'ECONNRESET', 'ERR_STREAM_DESTROYED']);
 
 /**
  * Spawns a child process and collects its output.
@@ -52,7 +54,6 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     cwd: undefined,
     env: process.env,
     ignoreOutput: false,
-    stdio: originalOpts?.input === undefined ? 'inherit' : 'pipe',
     isBuffer: false,
     shell: undefined,
     logger: undefined,
@@ -63,16 +64,6 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
   const opts = applyDefaults(defaults, originalOpts);
   const isBuffer = Boolean(opts.isBuffer);
   const spawnOpts = buildSpawnOptions(opts, originalOpts);
-  const {input} = opts;
-  if (input !== undefined) {
-    if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
-      throw new TypeError('input must be a string or Buffer');
-    }
-    const stdin = Array.isArray(spawnOpts.stdio) ? spawnOpts.stdio[0] : spawnOpts.stdio;
-    if (stdin != null && stdin !== 'pipe' && stdin !== 'overlapped') {
-      throw new TypeError('input requires a pipe for stdin');
-    }
-  }
 
   return await new Promise<TeenProcessExecResult<BufferProp<T>>>((resolve, reject) => {
     const proc = spawn(cmd, args, spawnOpts);
@@ -82,22 +73,6 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
 
     // Reject immediately so 'close' cannot win while we look up the working directory.
     proc.on('error', reject);
-
-    if (proc.stdin) {
-      proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
-        // A child may close stdin early. Let 'close' report its exit status and stderr.
-        if (
-          input !== undefined &&
-          (err.code === 'EPIPE' ||
-            err.code === 'EOF' ||
-            err.code === 'ECONNRESET' ||
-            err.code === 'ERR_STREAM_DESTROYED')
-        ) {
-          return;
-        }
-        reject(new Error(`Standard input '${err.syscall}' error: ${err.stack}`));
-      });
-    }
 
     const handleStream = (streamType: StreamName, buffer: CircularBuffer) => {
       const stream = proc[streamType];
@@ -177,9 +152,7 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
       }, opts.timeout);
     }
 
-    if (input !== undefined) {
-      proc.stdin?.end(input);
-    }
+    handleStdin(proc.stdin, opts.input, reject);
   }).catch(async (err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') {
       throw await formatEnoent(err, cmd, opts.cwd?.toString());
@@ -196,8 +169,33 @@ function applyDefaults<T extends TeenProcessExecOptions>(defaults: TeenProcessEx
   return {...defaults, ...definedOriginalOpts} as T;
 }
 
-function buildSpawnOptions<T extends TeenProcessExecOptions>(opts: T, originalOpts: T) {
-  return {
+function isStdinClosedError(err: NodeJS.ErrnoException): boolean {
+  return err.code !== undefined && STDIN_CLOSED_ERRORS.has(err.code);
+}
+
+function handleStdin(
+  stdin: ChildProcess['stdin'],
+  input: TeenProcessExecOptions['input'],
+  reject: (error: Error) => void,
+) {
+  if (!stdin) {
+    return;
+  }
+  stdin.on('error', (err: NodeJS.ErrnoException) => {
+    // A child may close stdin early. Let 'close' report its exit status and stderr.
+    if (input !== undefined && isStdinClosedError(err)) {
+      return;
+    }
+    reject(new Error(`Standard input '${err.syscall}' error: ${err.stack}`));
+  });
+  if (input !== undefined) {
+    stdin.end(input);
+  }
+}
+
+function buildSpawnOptions(opts: TeenProcessExecOptions, originalOpts: TeenProcessExecOptions): SpawnOptions {
+  const {input, stdio} = opts;
+  const spawnOpts: SpawnOptions = {
     cwd: opts.cwd,
     env: opts.env,
     shell: opts.shell,
@@ -208,6 +206,19 @@ function buildSpawnOptions<T extends TeenProcessExecOptions>(opts: T, originalOp
     windowsHide: opts.windowsHide,
     windowsVerbatimArguments: opts.windowsVerbatimArguments,
     signal: opts.signal,
-    ...(Object.prototype.hasOwnProperty.call(originalOpts, 'stdio') ? {stdio: opts.stdio} : {}),
   };
+  if (input !== undefined) {
+    if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
+      throw new TypeError('input must be a string or Buffer');
+    }
+    const stdin = Array.isArray(stdio) ? stdio[0] : stdio;
+    if (stdin != null && stdin !== 'pipe' && stdin !== 'overlapped') {
+      throw new TypeError('input requires a pipe for stdin');
+    }
+    spawnOpts.stdio = stdio ?? 'pipe';
+  } else if (Object.prototype.hasOwnProperty.call(originalOpts, 'stdio')) {
+    // Preserve the legacy fallback for an explicitly undefined stdio without input.
+    spawnOpts.stdio = stdio === undefined ? 'inherit' : stdio;
+  }
+  return spawnOpts;
 }
