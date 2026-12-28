@@ -69,8 +69,15 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     const stdoutBuffer = new CircularBuffer(opts.maxStdoutBufferSize);
     const stderrBuffer = new CircularBuffer(opts.maxStderrBufferSize);
     let timer: NodeJS.Timeout | null = null;
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
 
     proc.on('error', async (err: NodeJS.ErrnoException) => {
+      clearTimer();
       let error = err;
       if (error.code === 'ENOENT') {
         error = await formatEnoent(error, cmd, opts.cwd?.toString());
@@ -80,6 +87,7 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
 
     if (proc.stdin) {
       proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        clearTimer();
         reject(new Error(`Standard input '${err.syscall}' error: ${err.stack}`));
       });
     }
@@ -91,6 +99,7 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
       }
 
       stream.on('error', (err: NodeJS.ErrnoException) => {
+        clearTimer();
         const capitalizedStreamType = streamType.charAt(0).toUpperCase() + streamType.slice(1).toLowerCase();
         reject(new Error(`${capitalizedStreamType} '${err.syscall}' error: ${err.stack}`));
       });
@@ -133,9 +142,7 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     }
 
     proc.on('close', (code: number | null) => {
-      if (timer) {
-        clearTimeout(timer);
-      }
+      clearTimer();
       const {stdout, stderr} = getStdio(isBuffer);
       if (code === 0) {
         resolve({stdout, stderr, code} as TeenProcessExecResult<BufferProp<T>>);

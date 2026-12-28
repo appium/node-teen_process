@@ -22,6 +22,18 @@ describe('exec', function () {
     await assert.rejects(exec('doesnoteexist'));
   });
 
+  it('should clear timeout timer when spawn emits error', async function () {
+    const entryUrl = new URL('../lib/index.js', import.meta.url).href;
+    const script = `
+      import {exec} from ${JSON.stringify(entryUrl)};
+      try {
+        await exec('doesnoteexist', [], {timeout: 30000});
+      } catch {}
+    `;
+    const {code} = await exec(process.execPath, ['--input-type=module', '-e', script], {timeout: 5000});
+    assert.strictEqual(code, 0);
+  });
+
   it('should throw an error with a bad exit code', async function () {
     const cmd = await getFixture('bad_exit');
     let err: any;
