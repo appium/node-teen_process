@@ -9,6 +9,77 @@ import {getFixture} from './helpers.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe('exec', function () {
+  describe('input', function () {
+    const echo = ['-e', 'process.stdin.pipe(process.stdout)'];
+
+    it('writes UTF-8 text and closes stdin', async function () {
+      const input = '应用🚀'.repeat(32768);
+      const {stdout} = await exec(process.execPath, echo, {input, timeout: 10000});
+      assert.strictEqual(stdout, input);
+    });
+
+    it('preserves binary input with an explicit stdin pipe', async function () {
+      const input = Buffer.from([0, 128, 255]);
+      const {stdout} = await exec(process.execPath, echo, {
+        input,
+        isBuffer: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+        timeout: 10000,
+      });
+      assert.deepStrictEqual(stdout, input);
+    });
+
+    it('sends EOF for empty input', async function () {
+      const {stdout} = await exec(process.execPath, echo, {input: '', timeout: 10000});
+      assert.strictEqual(stdout, '');
+    });
+
+    it('uses pipes when stdio is explicitly undefined', async function () {
+      const {stdout} = await exec(process.execPath, echo, {input: 'text', stdio: undefined, timeout: 10000});
+      assert.strictEqual(stdout, 'text');
+    });
+
+    it('preserves ENOENT when spawning with input and a missing working directory', async function () {
+      await assert.rejects(exec(process.execPath, echo, {input: 'text', cwd: path.join(__dirname, 'missing-cwd')}), {
+        code: 'ENOENT',
+        message: /working directory/,
+      });
+    });
+
+    it('times out while input is still pending', async function () {
+      await assert.rejects(
+        exec(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+          input: Buffer.alloc(4 * 1024 * 1024),
+          timeout: 100,
+        }),
+        {code: null, message: /timed out/},
+      );
+    });
+
+    it('rejects incompatible stdin configurations before spawning', async function () {
+      await assert.rejects(exec('doesnoteexist', [], {input: 'x', stdio: 'inherit'}), /pipe for stdin/);
+      await assert.rejects(exec('doesnoteexist', [], {input: 'x', stdio: ['ignore']}), /pipe for stdin/);
+    });
+
+    it('allows a successful child to stop reading early', async function () {
+      const {stdout} = await exec(process.execPath, ['-e', "process.stdout.write('ok')"], {
+        input: Buffer.alloc(4 * 1024 * 1024),
+        timeout: 10000,
+      });
+      assert.strictEqual(stdout, 'ok');
+    });
+
+    it('preserves exit status and stderr when the child exits before reading input', async function () {
+      await assert.rejects(
+        exec(process.execPath, ['-e', "process.stderr.write('bad input'); process.exitCode = 2"], {
+          input: Buffer.alloc(4 * 1024 * 1024),
+          timeout: 10000,
+        }),
+        {code: 2, stderr: 'bad input'},
+      );
+    });
+  });
+
   it('should work with arguments like spawn', async function () {
     const cmd = 'ls';
     const args = [__dirname];

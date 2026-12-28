@@ -27,7 +27,11 @@ export interface TeenProcessProps {
 }
 
 /** Options accepted by exec (SpawnOptions + teen_process props). */
-export type TeenProcessExecOptions = SpawnOptions & TeenProcessProps;
+export type TeenProcessExecOptions = SpawnOptions &
+  TeenProcessProps & {
+    /** Write a UTF-8 string or raw bytes to the child's stdin and then close it. */
+    input?: string | Buffer;
+  };
 
 /** Additional properties attached to exec errors. */
 export type TeenProcessExecErrorProps = {

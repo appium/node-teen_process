@@ -1,11 +1,13 @@
-import {spawn} from 'node:child_process';
+import {spawn, type ChildProcess, type SpawnOptions} from 'node:child_process';
 import {StringDecoder} from 'node:string_decoder';
 
 import {quote} from 'shell-quote';
 
 import {CircularBuffer, MAX_BUFFER_SIZE} from './circular-buffer.js';
 import {formatEnoent} from './helpers.js';
-import type {TeenProcessExecOptions, TeenProcessExecResult, BufferProp, ExecError, StreamName} from './types.js';
+import type {TeenProcessExecOptions, TeenProcessExecResult, BufferProp, StreamName} from './types.js';
+
+const STDIN_CLOSED_ERRORS = new Set(['EPIPE', 'EOF', 'ECONNRESET', 'ERR_STREAM_DESTROYED']);
 
 /**
  * Spawns a child process and collects its output.
@@ -19,6 +21,7 @@ import type {TeenProcessExecOptions, TeenProcessExecResult, BufferProp, ExecErro
  * @param originalOpts - Execution options including timeout, encoding, environment, etc.
  * @returns Promise resolving to an object with stdout, stderr, and exit code
  *
+ * @throws {TypeError} When input is neither a string nor a Buffer, or input is provided without a stdin pipe
  * @throws {ExecError} When the process exits with non-zero code or times out
  *
  * @example
@@ -52,7 +55,6 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     cwd: undefined,
     env: process.env,
     ignoreOutput: false,
-    stdio: 'inherit',
     isBuffer: false,
     shell: undefined,
     logger: undefined,
@@ -68,99 +70,37 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     const proc = spawn(cmd, args, spawnOpts);
     const stdoutBuffer = new CircularBuffer(opts.maxStdoutBufferSize);
     const stderrBuffer = new CircularBuffer(opts.maxStderrBufferSize);
-    let timer: NodeJS.Timeout | null = null;
+    // Reject immediately so 'close' cannot win while we look up the working directory.
+    proc.on('error', reject);
+    attachOutput(proc, 'stdout', stdoutBuffer, opts, reject);
+    attachOutput(proc, 'stderr', stderrBuffer, opts, reject);
 
-    proc.on('error', async (err: NodeJS.ErrnoException) => {
-      let error = err;
-      if (error.code === 'ENOENT') {
-        error = await formatEnoent(error, cmd, opts.cwd?.toString());
-      }
-      reject(error);
+    function getStdio() {
+      return {
+        stdout: isBuffer ? stdoutBuffer.value() : stdoutBuffer.value().toString(opts.encoding),
+        stderr: isBuffer ? stderrBuffer.value() : stderrBuffer.value().toString(opts.encoding),
+      };
+    }
+
+    const timer = startTimeout(proc, opts, () => {
+      reject(createExecError(`Command '${rep}' timed out after ${opts.timeout}ms`, getStdio(), null));
     });
-
-    if (proc.stdin) {
-      proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
-        reject(new Error(`Standard input '${err.syscall}' error: ${err.stack}`));
-      });
-    }
-
-    const handleStream = (streamType: StreamName, buffer: CircularBuffer) => {
-      const stream = proc[streamType];
-      if (!stream) {
-        return;
-      }
-
-      stream.on('error', (err: NodeJS.ErrnoException) => {
-        const capitalizedStreamType = streamType.charAt(0).toUpperCase() + streamType.slice(1).toLowerCase();
-        reject(new Error(`${capitalizedStreamType} '${err.syscall}' error: ${err.stack}`));
-      });
-
-      if (opts.ignoreOutput) {
-        // https://github.com/nodejs/node/issues/4236
-        stream.on('data', () => {});
-        return;
-      }
-
-      const logDebug = typeof opts.logger?.debug === 'function' ? opts.logger.debug.bind(opts.logger) : null;
-      // StringDecoder keeps multi-byte characters split across chunks intact in logs
-      const decoder = logDebug ? new StringDecoder(opts.encoding) : null;
-      stream.on('data', (chunk: Buffer) => {
-        buffer.add(chunk);
-        const text = decoder?.write(chunk);
-        if (text) {
-          logDebug?.(text);
-        }
-      });
-      if (decoder) {
-        stream.on('end', () => {
-          const rest = decoder.end();
-          if (rest) {
-            logDebug?.(rest);
-          }
-        });
-      }
-    };
-
-    handleStream('stdout', stdoutBuffer);
-    handleStream('stderr', stderrBuffer);
-
-    function getStdio<U extends boolean>(
-      wantBuffer: U,
-    ): U extends true ? {stdout: Buffer; stderr: Buffer} : {stdout: string; stderr: string} {
-      const stdout = wantBuffer ? stdoutBuffer.value() : stdoutBuffer.value().toString(opts.encoding);
-      const stderr = wantBuffer ? stderrBuffer.value() : stderrBuffer.value().toString(opts.encoding);
-      return {stdout, stderr} as U extends true ? {stdout: Buffer; stderr: Buffer} : {stdout: string; stderr: string};
-    }
-
     proc.on('close', (code: number | null) => {
-      if (timer) {
-        clearTimeout(timer);
-      }
-      const {stdout, stderr} = getStdio(isBuffer);
+      clearTimeout(timer);
+      const output = getStdio();
       if (code === 0) {
-        resolve({stdout, stderr, code} as TeenProcessExecResult<BufferProp<T>>);
+        resolve({...output, code} as TeenProcessExecResult<BufferProp<T>>);
       } else {
-        const err = Object.assign(new Error(`Command '${rep}' exited with code ${code}`), {
-          stdout,
-          stderr,
-          code,
-        }) as ExecError;
-        reject(err);
+        reject(createExecError(`Command '${rep}' exited with code ${code}`, output, code));
       }
     });
 
-    if (opts.timeout) {
-      timer = setTimeout(() => {
-        const {stdout, stderr} = getStdio(isBuffer);
-        const err = Object.assign(new Error(`Command '${rep}' timed out after ${opts.timeout}ms`), {
-          stdout,
-          stderr,
-          code: null,
-        }) as ExecError;
-        reject(err);
-        proc.kill(opts.killSignal ?? 'SIGTERM');
-      }, opts.timeout);
+    handleStdin(proc.stdin, opts.input, reject);
+  }).catch(async (err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') {
+      throw await formatEnoent(err, cmd, opts.cwd?.toString());
     }
+    throw err;
   });
 }
 
@@ -172,8 +112,94 @@ function applyDefaults<T extends TeenProcessExecOptions>(defaults: TeenProcessEx
   return {...defaults, ...definedOriginalOpts} as T;
 }
 
-function buildSpawnOptions<T extends TeenProcessExecOptions>(opts: T, originalOpts: T) {
-  return {
+function attachOutput(
+  proc: ChildProcess,
+  streamType: StreamName,
+  buffer: CircularBuffer,
+  opts: TeenProcessExecOptions,
+  reject: (error: Error) => void,
+) {
+  const stream = proc[streamType];
+  if (!stream) {
+    return;
+  }
+
+  stream.on('error', (err: NodeJS.ErrnoException) => {
+    const capitalizedStreamType = streamType.charAt(0).toUpperCase() + streamType.slice(1).toLowerCase();
+    reject(new Error(`${capitalizedStreamType} '${err.syscall}' error: ${err.stack}`));
+  });
+
+  if (opts.ignoreOutput) {
+    // https://github.com/nodejs/node/issues/4236
+    stream.on('data', () => {});
+    return;
+  }
+
+  const logDebug = typeof opts.logger?.debug === 'function' ? opts.logger.debug.bind(opts.logger) : null;
+  // StringDecoder keeps multi-byte characters split across chunks intact in logs
+  const decoder = logDebug ? new StringDecoder(opts.encoding) : null;
+  stream.on('data', (chunk: Buffer) => {
+    buffer.add(chunk);
+    const text = decoder?.write(chunk);
+    if (text) {
+      logDebug?.(text);
+    }
+  });
+  if (decoder) {
+    stream.on('end', () => {
+      const rest = decoder.end();
+      if (rest) {
+        logDebug?.(rest);
+      }
+    });
+  }
+}
+
+function createExecError(
+  message: string,
+  output: {stdout: string | Buffer; stderr: string | Buffer},
+  code: number | null,
+) {
+  return Object.assign(new Error(message), output, {code});
+}
+
+function startTimeout(proc: ChildProcess, opts: TeenProcessExecOptions, onTimeout: () => void) {
+  if (!opts.timeout) {
+    return undefined;
+  }
+  return setTimeout(() => {
+    onTimeout();
+    proc.kill(opts.killSignal ?? 'SIGTERM');
+  }, opts.timeout);
+}
+
+function isStdinClosedError(err: NodeJS.ErrnoException): boolean {
+  return err.code !== undefined && STDIN_CLOSED_ERRORS.has(err.code);
+}
+
+function handleStdin(
+  stdin: ChildProcess['stdin'],
+  input: TeenProcessExecOptions['input'],
+  reject: (error: Error) => void,
+) {
+  if (!stdin) {
+    return;
+  }
+  stdin.on('error', (err: NodeJS.ErrnoException) => {
+    // A child may close stdin early. Let 'close' report its exit status and stderr.
+    if (input !== undefined && isStdinClosedError(err)) {
+      return;
+    }
+    reject(new Error(`Standard input '${err.syscall}' error: ${err.stack}`));
+  });
+  if (input !== undefined) {
+    stdin.end(input);
+  }
+}
+
+function buildSpawnOptions(opts: TeenProcessExecOptions, originalOpts: TeenProcessExecOptions): SpawnOptions {
+  const {input, stdio} = opts;
+  const spawnOpts: SpawnOptions = {
     cwd: opts.cwd,
     env: opts.env,
     shell: opts.shell,
@@ -184,6 +210,19 @@ function buildSpawnOptions<T extends TeenProcessExecOptions>(opts: T, originalOp
     windowsHide: opts.windowsHide,
     windowsVerbatimArguments: opts.windowsVerbatimArguments,
     signal: opts.signal,
-    ...(Object.prototype.hasOwnProperty.call(originalOpts, 'stdio') ? {stdio: opts.stdio} : {}),
   };
+  if (input !== undefined) {
+    if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
+      throw new TypeError('input must be a string or Buffer');
+    }
+    const stdin = Array.isArray(stdio) ? stdio[0] : stdio;
+    if (stdin != null && stdin !== 'pipe' && stdin !== 'overlapped') {
+      throw new TypeError('input requires a pipe for stdin');
+    }
+    spawnOpts.stdio = stdio ?? 'pipe';
+  } else if (Object.prototype.hasOwnProperty.call(originalOpts, 'stdio')) {
+    // Preserve the legacy fallback for an explicitly undefined stdio without input.
+    spawnOpts.stdio = stdio === undefined ? 'inherit' : stdio;
+  }
+  return spawnOpts;
 }
