@@ -325,6 +325,29 @@ describe('SubProcess', function () {
       }
     });
 
+    it('should reset expectingExit and emit die when a process exits after stop times out', async function () {
+      const subproc = new SubProcess(process.execPath, [
+        '-e',
+        'console.log("ready"); setTimeout(() => process.exit(1), 150);',
+      ]);
+      let dieCaught = false;
+      let stopCaught = false;
+      subproc.on('die', () => {
+        dieCaught = true;
+      });
+      subproc.on('stop', () => {
+        stopCaught = true;
+      });
+      await subproc.start((stdout) => stdout.includes('ready'), 5000);
+      const exited = new Promise<void>((resolve) => subproc.once('exit', () => resolve()));
+      // Simulate a process that ignores the stop signal
+      subproc.proc!.kill = () => false;
+      await assert.rejects(subproc.stop('SIGTERM', 25), /Process didn't end/);
+      await exited;
+      assert.strictEqual(dieCaught, true);
+      assert.strictEqual(stopCaught, false);
+    });
+
     it('should error if there is no process to stop', async function () {
       const subproc = new SubProcess('ls');
       await assert.rejects(subproc.stop(), /Can't stop/);

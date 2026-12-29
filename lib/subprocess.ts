@@ -186,16 +186,20 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
     if (!this.isRunning) {
       throw new Error(`Can't stop process; it's not currently running (cmd: '${this.rep}')`);
     }
+    const proc = this.proc;
     return await new Promise<void>((resolve, reject) => {
-      const stopTimeoutTimer = setTimeout(() => {
-        reject(new Error(`Process didn't end after ${timeout}ms (cmd: '${this.rep}')`));
-      }, timeout).unref();
-      this.proc?.once('close', () => {
+      const onClose = () => {
         clearTimeout(stopTimeoutTimer);
         resolve();
-      });
+      };
+      const stopTimeoutTimer = setTimeout(() => {
+        proc?.off('close', onClose);
+        this.expectingExit = false;
+        reject(new Error(`Process didn't end after ${timeout}ms (cmd: '${this.rep}')`));
+      }, timeout).unref();
+      proc?.once('close', onClose);
       this.expectingExit = true;
-      this.proc?.kill(signal);
+      proc?.kill(signal);
     });
   }
 
