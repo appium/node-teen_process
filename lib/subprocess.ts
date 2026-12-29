@@ -53,7 +53,7 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
   private args: string[];
   private cmd: string;
   private opts: TSubProcessOptions;
-  private expectingExit: boolean;
+  private pendingStops: WeakMap<ChildProcess, number>;
 
   constructor(cmd: string, args: string[] = [], opts?: TSubProcessOptions) {
     super();
@@ -74,7 +74,7 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
     this.args = args;
     this.proc = null;
     this.opts = opts ?? ({} as TSubProcessOptions);
-    this.expectingExit = false;
+    this.pendingStops = new WeakMap();
 
     this.rep = quote([String(cmd), ...args]);
   }
@@ -165,6 +165,10 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
   /**
    * Stops the running subprocess by sending a signal.
    *
+   * If every pending `stop()` call for the current process times out before the
+   * process exits, a later exit is no longer classified as `'stop'` and emits
+   * `'end'` (for exit code `0`) or `'die'` instead.
+   *
    * @param signal - Signal to send to the process (default: 'SIGTERM')
    * @param timeout - Maximum time to wait for process to exit in ms (default: 10000)
    *
@@ -183,23 +187,32 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
    * ```
    */
   async stop(signal: NodeJS.Signals = 'SIGTERM', timeout = 10000): Promise<void> {
-    if (!this.isRunning) {
+    const proc = this.proc;
+    if (!proc) {
       throw new Error(`Can't stop process; it's not currently running (cmd: '${this.rep}')`);
     }
-    const proc = this.proc;
+    this.pendingStops.set(proc, (this.pendingStops.get(proc) ?? 0) + 1);
     return await new Promise<void>((resolve, reject) => {
+      const releasePendingStop = () => {
+        const remaining = (this.pendingStops.get(proc) ?? 0) - 1;
+        if (remaining > 0) {
+          this.pendingStops.set(proc, remaining);
+        } else {
+          this.pendingStops.delete(proc);
+        }
+      };
       const onClose = () => {
         clearTimeout(stopTimeoutTimer);
+        releasePendingStop();
         resolve();
       };
       const stopTimeoutTimer = setTimeout(() => {
-        proc?.off('close', onClose);
-        this.expectingExit = false;
+        proc.off('close', onClose);
+        releasePendingStop();
         reject(new Error(`Process didn't end after ${timeout}ms (cmd: '${this.rep}')`));
       }, timeout).unref();
-      proc?.once('close', onClose);
-      this.expectingExit = true;
-      proc?.kill(signal);
+      proc.once('close', onClose);
+      proc.kill(signal);
     });
   }
 
@@ -313,17 +326,21 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
   }
 
   private attachExitHandler(): void {
-    this.proc?.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+    const proc = this.proc;
+    proc?.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
       this.emit('exit', code, signal);
 
-      let event: 'stop' | 'die' | 'end' = this.expectingExit ? 'stop' : 'die';
-      if (!this.expectingExit && code === 0) {
+      const expectingExit = (this.pendingStops.get(proc) ?? 0) > 0;
+      let event: 'stop' | 'die' | 'end' = expectingExit ? 'stop' : 'die';
+      if (!expectingExit && code === 0) {
         event = 'end';
       }
       this.emit(event, code, signal);
 
-      this.proc = null;
-      this.expectingExit = false;
+      if (this.proc === proc) {
+        this.proc = null;
+      }
+      this.pendingStops.delete(proc);
     });
   }
 
