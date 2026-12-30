@@ -238,6 +238,9 @@ you can do that by passing a second parameter in milliseconds to `start()`:
 await proc.start(null, 1000);
 ```
 
+If the process ends before the `startDetector` returns true, `start()` throws
+an error with the exit code and the signal of the process.
+
 ### Finishing Processes
 
 After the process has been started you can use `join()` to wait for it to

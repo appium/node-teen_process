@@ -143,10 +143,30 @@ describe('SubProcess', function () {
         }
         return false;
       };
-      s = new SubProcess('ls');
+      s = new SubProcess(await getFixture('sleepyproc'), ['ls']);
       const start = Date.now();
       await assert.rejects(s.start(sd, 500), /process did not start within/i);
       assert.ok(Date.now() - start < 600);
+    });
+    it('should reject if the process ends before a custom startDetector matches', async function () {
+      const sd = (stdout: string | Buffer) => String(stdout).startsWith('Starting ');
+      s = new SubProcess(process.execPath, [
+        '-e',
+        'console.error("cannot open shared object file"); process.exit(127)',
+      ]);
+      await assert.rejects(s.start(sd), /ended with exitcode 127.* before its start was detected/i);
+      assert.strictEqual(s.isRunning, false);
+    });
+    it('should reject if the process ends without any output for the default startDetector', async function () {
+      s = new SubProcess(process.execPath, ['-e', '']);
+      await assert.rejects(s.start(), /ended with exitcode 0.* before its start was detected/i);
+    });
+    it('should reject before the start timeout if the process has already ended', async function () {
+      const sd = (stdout: string | Buffer) => String(stdout).includes('nothere');
+      s = new SubProcess(process.execPath, ['-e', 'console.log("foo")']);
+      const start = Date.now();
+      await assert.rejects(s.start(sd, 30000), /before its start was detected/i);
+      assert.ok(Date.now() - start < 10000);
     });
   });
 

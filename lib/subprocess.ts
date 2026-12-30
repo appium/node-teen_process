@@ -140,6 +140,22 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
       });
       this.attachExitHandler();
 
+      // 'close' means the process has ended and all its output is consumed,
+      // so a pending detector can never match after that
+      const proc = this.proc;
+      const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (detector) {
+          reject(
+            new Error(
+              `Process ended with exitcode ${code}, signal ${signal} before its start was detected (cmd: '${this.rep}')`,
+            ),
+          );
+        }
+      };
+      proc.once('close', onClose);
+      // spawn failures are reported by the error handler
+      proc.once('error', () => proc.off('close', onClose));
+
       if (!detector) {
         startDelayTimer = setTimeout(() => resolve(), args.startDelay);
       }
