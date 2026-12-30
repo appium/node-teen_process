@@ -325,6 +325,56 @@ describe('SubProcess', function () {
       }
     });
 
+    it('should reset pending stop state and emit die when a process exits after stop times out', async function () {
+      const subproc = new SubProcess(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 10000);']);
+      let dieCaught = false;
+      let stopCaught = false;
+      subproc.on('die', () => {
+        dieCaught = true;
+      });
+      subproc.on('stop', () => {
+        stopCaught = true;
+      });
+      await subproc.start((stdout) => stdout.includes('ready'), 5000);
+      const exited = new Promise<void>((resolve) => subproc.once('exit', () => resolve()));
+      // Simulate a process that ignores the stop signal
+      subproc.proc!.kill = () => false;
+      try {
+        await assert.rejects(subproc.stop('SIGTERM', 25), /Process didn't end/);
+      } finally {
+        if (subproc.pid) {
+          process.kill(subproc.pid, 'SIGKILL');
+        }
+      }
+      await exited;
+      assert.strictEqual(dieCaught, true);
+      assert.strictEqual(stopCaught, false);
+    });
+
+    it('should still emit stop when one stop() times out while another stop() is pending', async function () {
+      const subproc = new SubProcess(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 10000);']);
+      let dieCaught = false;
+      let stopCaught = false;
+      subproc.on('die', () => {
+        dieCaught = true;
+      });
+      subproc.on('stop', () => {
+        stopCaught = true;
+      });
+      await subproc.start((stdout) => stdout.includes('ready'), 5000);
+      const realKill = subproc.proc!.kill.bind(subproc.proc!);
+      subproc.proc!.kill = () => false;
+      const longStop = subproc.stop('SIGTERM', 5000);
+      try {
+        await assert.rejects(subproc.stop('SIGINT', 25), /Process didn't end/);
+      } finally {
+        realKill('SIGKILL');
+      }
+      await longStop;
+      assert.strictEqual(stopCaught, true);
+      assert.strictEqual(dieCaught, false);
+    });
+
     it('should error if there is no process to stop', async function () {
       const subproc = new SubProcess('ls');
       await assert.rejects(subproc.stop(), /Can't stop/);

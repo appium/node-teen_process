@@ -162,7 +162,8 @@ proc.on('exit', (code, signal) => {
 
 proc.on('stop', (code, signal) => {
   // if we get here, we know that we intentionally stopped the proc
-  // by calling proc.stop
+  // by calling proc.stop (if all pending stop() calls time out before
+  // the process exits, a later exit emits 'end' or 'die' instead)
 });
 
 proc.on('end', (code, signal) => {
