@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
 import path from 'node:path';
 import {describe, it, beforeEach, afterEach} from 'node:test';
 import {fileURLToPath} from 'node:url';
@@ -373,6 +374,36 @@ describe('SubProcess', function () {
       await longStop;
       assert.strictEqual(stopCaught, true);
       assert.strictEqual(dieCaught, false);
+    });
+
+    it('should emit stop for a restarted process when the previous stop times out', async function (t) {
+      const subproc = new SubProcess(process.execPath, ['-e', 'process.stdin.resume(); console.log("ready");']);
+      t.after(() => subproc.proc?.stdin?.end());
+      await subproc.start();
+
+      // Simulate a descendant keeping stdout open after the first child exits.
+      const first = subproc.proc!;
+      const emit = first.emit.bind(first);
+      t.mock.method(first, 'emit', (event: string, ...args: unknown[]) => event !== 'close' && emit(event, ...args));
+      t.mock.timers.enable({apis: ['setTimeout']});
+      const exited = once(first, 'exit');
+      const firstStop = subproc.stop('SIGTERM', 25);
+      await exited;
+
+      await subproc.start();
+      const events: string[] = [];
+      for (const event of ['stop', 'end', 'die']) {
+        subproc.on(event, () => events.push(event));
+      }
+      // Keep the second child alive until the first stop times out, then let it exit cleanly.
+      const second = subproc.proc!;
+      t.mock.method(second, 'kill', () => true);
+      const secondStop = subproc.stop();
+      t.mock.timers.tick(25);
+      await assert.rejects(firstStop, /Process didn't end/);
+      second.stdin!.end();
+      await secondStop;
+      assert.deepStrictEqual(events, ['stop']);
     });
 
     it('should error if there is no process to stop', async function () {
