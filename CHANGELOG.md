@@ -1,3 +1,9 @@
+## [5.1.1](https://github.com/appium/node-teen_process/compare/v5.1.0...v5.1.1) (2026-12-30)
+
+### Bug Fixes
+
+* reset expectingExit and detach close listener when stop() times out ([#502](https://github.com/appium/node-teen_process/issues/502)) ([bbf4da9](https://github.com/appium/node-teen_process/commit/bbf4da9cc30fce492bab731cd67463db01235827))
+
 ## [5.1.0](https://github.com/appium/node-teen_process/compare/v5.0.2...v5.1.0) (2026-12-28)
 
 ### Features
