@@ -238,8 +238,10 @@ you can do that by passing a second parameter in milliseconds to `start()`:
 await proc.start(null, 1000);
 ```
 
-If the process ends before the `startDetector` returns true, `start()` throws
-an error with the exit code and the signal of the process.
+If the process exits and its output streams close before `startDetector`
+returns true, `start()` rejects with an error that includes the exit code and
+signal. A descendant process can keep stdout or stderr open, so `start()` may
+remain pending indefinitely without a timeout.
 
 ### Finishing Processes
 
