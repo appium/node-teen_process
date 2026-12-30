@@ -1,3 +1,9 @@
+## [5.1.2](https://github.com/appium/node-teen_process/compare/v5.1.1...v5.1.2) (2026-12-30)
+
+### Bug Fixes
+
+* reject start() when the process ends before its start is detected ([#499](https://github.com/appium/node-teen_process/issues/499)) ([61a6f5c](https://github.com/appium/node-teen_process/commit/61a6f5c7d2b576281c99f6a2dad858d70572c54e))
+
 ## [5.1.1](https://github.com/appium/node-teen_process/compare/v5.1.0...v5.1.1) (2026-12-30)
 
 ### Bug Fixes
