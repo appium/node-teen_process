@@ -119,11 +119,16 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
   ): Promise<void> {
     const args = this.parseStartArgs(startDetector, timeoutMs, detach);
     let detector = args.detector;
+    let proc: ChildProcess | null = null;
+    let onClose: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
+    let onError: (() => void) | null = null;
     let startDelayTimer: NodeJS.Timeout | null = null;
     let startTimeoutTimer: NodeJS.Timeout | null = null;
 
     return await new Promise<void>((resolve, reject) => {
-      this.proc = spawn(this.cmd, this.args, this.opts);
+      const spawned = spawn(this.cmd, this.args, this.opts);
+      proc = spawned;
+      this.proc = spawned;
 
       this.attachErrorHandler(reject);
       this.attachOutputHandlers((stdout, stderr) => {
@@ -133,6 +138,7 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
             resolve();
           }
         } catch (e) {
+          detector = null;
           reject(e as Error);
         }
 
@@ -142,8 +148,7 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
 
       // 'close' means the process has ended and all its output is consumed,
       // so a pending detector can never match after that
-      const proc = this.proc;
-      const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      const closeHandler = (code: number | null, signal: NodeJS.Signals | null) => {
         if (detector) {
           reject(
             new Error(
@@ -152,9 +157,12 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
           );
         }
       };
-      proc.once('close', onClose);
+      const errorHandler = () => spawned.off('close', closeHandler);
+      onClose = closeHandler;
+      onError = errorHandler;
+      spawned.once('close', closeHandler);
       // spawn failures are reported by the error handler
-      proc.once('error', () => proc.off('close', onClose));
+      spawned.once('error', errorHandler);
 
       if (!detector) {
         startDelayTimer = setTimeout(() => resolve(), args.startDelay);
@@ -162,10 +170,18 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
 
       if (typeof args.timeoutMs === 'number' || (args.timeoutMs as any) instanceof Number) {
         startTimeoutTimer = setTimeout(() => {
+          detector = null;
           reject(new Error(`The process did not start within ${args.timeoutMs}ms (cmd: '${this.rep}')`));
         }, Number(args.timeoutMs));
       }
     }).finally(() => {
+      detector = null;
+      if (proc && onClose) {
+        proc.off('close', onClose);
+      }
+      if (proc && onError) {
+        proc.off('error', onError);
+      }
       if (startDelayTimer) {
         clearTimeout(startDelayTimer);
       }
@@ -217,18 +233,31 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
           this.pendingStops.delete(proc);
         }
       };
-      const onClose = () => {
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) {
+          return;
+        }
+        cleanedUp = true;
         clearTimeout(stopTimeoutTimer);
+        proc.off('close', onClose);
         releasePendingStop();
+      };
+      const onClose = () => {
+        cleanup();
         resolve();
       };
       const stopTimeoutTimer = setTimeout(() => {
-        proc.off('close', onClose);
-        releasePendingStop();
+        cleanup();
         reject(new Error(`Process didn't end after ${timeout}ms (cmd: '${this.rep}')`));
       }, timeout).unref();
       proc.once('close', onClose);
-      proc.kill(signal);
+      try {
+        proc.kill(signal);
+      } catch (err) {
+        cleanup();
+        reject(err);
+      }
     });
   }
 

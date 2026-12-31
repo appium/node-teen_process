@@ -168,6 +168,71 @@ describe('SubProcess', function () {
       await assert.rejects(s.start(sd, 30000), /before its start was detected/i);
       assert.ok(Date.now() - start < 10000);
     });
+    const waitForOutput = (subproc: SubProcess, text: string) =>
+      new Promise<void>((resolve) => {
+        const listener = (stdout: string | Buffer) => {
+          if (String(stdout).includes(text)) {
+            subproc.off('output', listener);
+            resolve();
+          }
+        };
+        subproc.on('output', listener);
+      });
+
+    it('should stop invoking startDetector and detach listeners after start times out', async function (t) {
+      let calls = 0;
+      t.mock.timers.enable({apis: ['setTimeout']});
+      s = new SubProcess(process.execPath, [
+        '-e',
+        'console.log("first"); process.stdin.once("data", () => console.log("second"));',
+      ]);
+      const firstOutput = once(s, 'output');
+      const startPromise = s.start((stdout: string | Buffer) => {
+        calls++;
+        return String(stdout).includes('never');
+      }, 50);
+      await firstOutput;
+      const closeListenersBefore = s.proc!.listenerCount('close');
+      const errorListenersBefore = s.proc!.listenerCount('error');
+      const callsBeforeTimeout = calls;
+      assert.ok(callsBeforeTimeout >= 1);
+
+      t.mock.timers.tick(50);
+      await assert.rejects(startPromise, /process did not start within/i);
+      assert.strictEqual(s.proc!.listenerCount('close'), closeListenersBefore - 1);
+      assert.strictEqual(s.proc!.listenerCount('error'), errorListenersBefore - 1);
+
+      const secondOutput = waitForOutput(s, 'second');
+      const exited = once(s, 'exit');
+      s.proc!.stdin!.end('go\n');
+      await secondOutput;
+      await exited;
+      assert.strictEqual(calls, callsBeforeTimeout);
+    });
+    it('should stop invoking startDetector and detach listeners after startDetector throws', async function () {
+      let calls = 0;
+      s = new SubProcess(process.execPath, [
+        '-e',
+        'console.log("first"); process.stdin.once("data", () => console.log("second"));',
+      ]);
+      const startPromise = s.start(() => {
+        calls++;
+        throw new Error('detector failed');
+      });
+      const closeListenersBefore = s.proc!.listenerCount('close');
+      const errorListenersBefore = s.proc!.listenerCount('error');
+      await assert.rejects(startPromise, /detector failed/);
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(s.proc!.listenerCount('close'), closeListenersBefore - 1);
+      assert.strictEqual(s.proc!.listenerCount('error'), errorListenersBefore - 1);
+
+      const secondOutput = waitForOutput(s, 'second');
+      const exited = once(s, 'exit');
+      s.proc!.stdin!.end('go\n');
+      await secondOutput;
+      await exited;
+      assert.strictEqual(calls, 1);
+    });
   });
 
   describe('listening for data', function () {
@@ -424,6 +489,38 @@ describe('SubProcess', function () {
       second.stdin!.end();
       await secondStop;
       assert.deepStrictEqual(events, ['stop']);
+    });
+
+    it('should release pending stop state, timer, and close listener when kill throws', async function (t) {
+      const clearTimeoutSpy = t.mock.method(globalThis, 'clearTimeout');
+      for (const [exitCode, expectedEvent] of [
+        [0, 'end'],
+        [2, 'die'],
+      ] as const) {
+        const subproc = new SubProcess(process.execPath, [
+          '-e',
+          `console.log("ready"); process.stdin.once("data", () => process.exit(${exitCode}));`,
+        ]);
+        t.after(() => subproc.proc?.stdin?.end());
+        const events: string[] = [];
+        for (const event of ['stop', 'end', 'die']) {
+          subproc.on(event, () => events.push(event));
+        }
+        await subproc.start((stdout) => stdout.includes('ready'), 5000);
+        const closeListenersBefore = subproc.proc!.listenerCount('close');
+        const clearCallsBefore = clearTimeoutSpy.mock.callCount();
+
+        await assert.rejects(subproc.stop('NOT_A_REAL_SIGNAL' as NodeJS.Signals, 5000), {
+          code: 'ERR_UNKNOWN_SIGNAL',
+        });
+        assert.strictEqual(subproc.proc!.listenerCount('close'), closeListenersBefore);
+        assert.strictEqual(clearTimeoutSpy.mock.callCount(), clearCallsBefore + 1);
+
+        const exited = once(subproc, 'exit');
+        subproc.proc!.stdin!.end('go\n');
+        await exited;
+        assert.deepStrictEqual(events, [expectedEvent]);
+      }
     });
 
     it('should error if there is no process to stop', async function () {
