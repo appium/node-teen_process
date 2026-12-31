@@ -523,6 +523,27 @@ describe('SubProcess', function () {
       }
     });
 
+    it('should ignore post-spawn error events instead of re-entering kill or clearing exit listeners', async function (t) {
+      const subproc = new SubProcess(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 1000);']);
+      const events: string[] = [];
+      for (const event of ['stop', 'end', 'die']) {
+        subproc.on(event, () => events.push(event));
+      }
+      await subproc.start((stdout) => stdout.includes('ready'), 5000);
+      assert.ok(subproc.pid !== null);
+      const killSpy = t.mock.method(subproc.proc!, 'kill');
+
+      const err = Object.assign(new Error('kill EPERM'), {code: 'EPERM'});
+      subproc.proc!.emit('error', err);
+
+      assert.strictEqual(killSpy.mock.callCount(), 0);
+      assert.strictEqual(subproc.isRunning, true);
+
+      killSpy.mock.restore();
+      await subproc.stop();
+      assert.deepStrictEqual(events, ['stop']);
+    });
+
     it('should error if there is no process to stop', async function () {
       const subproc = new SubProcess('ls');
       await assert.rejects(subproc.stop(), /Can't stop/);
