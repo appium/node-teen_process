@@ -1,3 +1,9 @@
+## [5.1.3](https://github.com/appium/node-teen_process/compare/v5.1.2...v5.1.3) (2027-01-01)
+
+### Bug Fixes
+
+* clean up SubProcess start() and stop() state ([#505](https://github.com/appium/node-teen_process/issues/505)) ([d078b0c](https://github.com/appium/node-teen_process/commit/d078b0ccb19a41da179bea4ed577ba6a4e2fe6a9))
+
 ## [5.1.2](https://github.com/appium/node-teen_process/compare/v5.1.1...v5.1.2) (2026-12-30)
 
 ### Bug Fixes
