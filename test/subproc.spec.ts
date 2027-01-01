@@ -525,6 +525,7 @@ describe('SubProcess', function () {
 
     it('should ignore post-spawn error events instead of re-entering kill or clearing exit listeners', async function (t) {
       const subproc = new SubProcess(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 1000);']);
+      t.after(() => subproc.proc?.kill());
       const events: string[] = [];
       for (const event of ['stop', 'end', 'die']) {
         subproc.on(event, () => events.push(event));
