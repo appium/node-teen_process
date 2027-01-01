@@ -337,7 +337,11 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
         );
       }
     };
-    const errorHandler = () => proc.off('close', closeHandler);
+    const errorHandler = () => {
+      if (proc.pid === undefined) {
+        proc.off('close', closeHandler);
+      }
+    };
     proc.once('close', closeHandler);
     // spawn failures are reported by the error handler
     proc.once('error', errorHandler);
@@ -374,6 +378,9 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
       // Post-spawn errors (e.g. EPERM from kill()) must not re-enter kill() or
       // strip exit listeners from a still-running child.
       if (proc.pid !== undefined) {
+        if (err.code === 'ABORT_ERR') {
+          reject(err);
+        }
         return;
       }
 

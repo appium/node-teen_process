@@ -544,6 +544,45 @@ describe('SubProcess', function () {
       assert.deepStrictEqual(events, ['stop']);
     });
 
+    it('should reject pending detector startup with ABORT_ERR when aborted after spawn', async function (t) {
+      const controller = new AbortController();
+      const child = new SubProcess(process.execPath, ['-e', 'process.stdin.resume()'], {
+        signal: controller.signal,
+      });
+      t.after(() => child.proc?.kill());
+      const starting = child.start(() => false, 5000);
+      await once(child.proc!, 'spawn');
+      const killSpy = t.mock.method(child.proc!, 'kill');
+      controller.abort();
+      await assert.rejects(starting, {code: 'ABORT_ERR'});
+      // Only Node's built-in AbortSignal handler should call kill(), not attachErrorHandler ('SIGINT')
+      assert.strictEqual(killSpy.mock.callCount(), 1);
+      assert.ok(killSpy.mock.calls.every((call) => call.arguments[0] !== 'SIGINT'));
+    });
+
+    it('should reject pending delay startup with ABORT_ERR when aborted after spawn', async function (t) {
+      const controller = new AbortController();
+      const child = new SubProcess(process.execPath, ['-e', 'process.stdin.resume()'], {
+        signal: controller.signal,
+      });
+      t.after(() => child.proc?.kill());
+      const starting = child.start(200);
+      await once(child.proc!, 'spawn');
+      controller.abort();
+      await assert.rejects(starting, {code: 'ABORT_ERR'});
+    });
+
+    it('should still reject pending detector startup on close after nonfatal post-spawn error', async function (t) {
+      const child = new SubProcess(process.execPath, ['-e', 'process.stdin.resume()']);
+      t.after(() => child.proc?.kill());
+      const starting = child.start(() => false, 5000);
+      await once(child.proc!, 'spawn');
+      const err = Object.assign(new Error('kill EPERM'), {code: 'EPERM'});
+      child.proc!.emit('error', err);
+      child.proc!.stdin!.end();
+      await assert.rejects(starting, /Process ended with exitcode .* before its start was detected/);
+    });
+
     it('should error if there is no process to stop', async function () {
       const subproc = new SubProcess('ls');
       await assert.rejects(subproc.stop(), /Can't stop/);
