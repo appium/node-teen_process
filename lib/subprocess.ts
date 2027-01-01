@@ -119,13 +119,14 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
   ): Promise<void> {
     const args = this.parseStartArgs(startDetector, timeoutMs, detach);
     let detector = args.detector;
-    let startDelayTimer: NodeJS.Timeout | null = null;
-    let startTimeoutTimer: NodeJS.Timeout | null = null;
+    args.detector = null;
+    const disposers: Array<() => void> = [];
 
     return await new Promise<void>((resolve, reject) => {
-      this.proc = spawn(this.cmd, this.args, this.opts);
+      const spawned = spawn(this.cmd, this.args, this.opts);
+      this.proc = spawned;
 
-      this.attachErrorHandler(reject);
+      this.attachErrorHandler(spawned, reject);
       this.attachOutputHandlers((stdout, stderr) => {
         try {
           if (detector && detector(stdout, stderr)) {
@@ -133,6 +134,7 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
             resolve();
           }
         } catch (e) {
+          detector = null;
           reject(e as Error);
         }
 
@@ -140,37 +142,22 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
       });
       this.attachExitHandler();
 
-      // 'close' means the process has ended and all its output is consumed,
-      // so a pending detector can never match after that
-      const proc = this.proc;
-      const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
-        if (detector) {
-          reject(
-            new Error(
-              `Process ended with exitcode ${code}, signal ${signal} before its start was detected (cmd: '${this.rep}')`,
-            ),
-          );
-        }
-      };
-      proc.once('close', onClose);
-      // spawn failures are reported by the error handler
-      proc.once('error', () => proc.off('close', onClose));
-
-      if (!detector) {
-        startDelayTimer = setTimeout(() => resolve(), args.startDelay);
-      }
-
-      if (typeof args.timeoutMs === 'number' || (args.timeoutMs as any) instanceof Number) {
-        startTimeoutTimer = setTimeout(() => {
-          reject(new Error(`The process did not start within ${args.timeoutMs}ms (cmd: '${this.rep}')`));
-        }, Number(args.timeoutMs));
-      }
+      disposers.push(this.watchEarlyExit(spawned, () => Boolean(detector), reject));
+      disposers.push(
+        this.scheduleStartTimers(
+          args,
+          Boolean(detector),
+          () => resolve(),
+          () => {
+            detector = null;
+            reject(new Error(`The process did not start within ${args.timeoutMs}ms (cmd: '${this.rep}')`));
+          },
+        ),
+      );
     }).finally(() => {
-      if (startDelayTimer) {
-        clearTimeout(startDelayTimer);
-      }
-      if (startTimeoutTimer) {
-        clearTimeout(startTimeoutTimer);
+      detector = null;
+      for (const dispose of disposers) {
+        dispose();
       }
       if (args.detach && this.proc) {
         this.proc.unref();
@@ -217,18 +204,31 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
           this.pendingStops.delete(proc);
         }
       };
-      const onClose = () => {
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) {
+          return;
+        }
+        cleanedUp = true;
         clearTimeout(stopTimeoutTimer);
+        proc.off('close', onClose);
         releasePendingStop();
+      };
+      const onClose = () => {
+        cleanup();
         resolve();
       };
       const stopTimeoutTimer = setTimeout(() => {
-        proc.off('close', onClose);
-        releasePendingStop();
+        cleanup();
         reject(new Error(`Process didn't end after ${timeout}ms (cmd: '${this.rep}')`));
       }, timeout).unref();
       proc.once('close', onClose);
-      proc.kill(signal);
+      try {
+        proc.kill(signal);
+      } catch (err) {
+        cleanup();
+        reject(err);
+      }
     });
   }
 
@@ -325,10 +325,67 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
     }
   }
 
-  private attachErrorHandler(reject: (reason: Error) => void): void {
-    this.proc?.on('error', async (err: NodeJS.ErrnoException) => {
-      this.proc?.removeAllListeners('exit');
-      this.proc?.kill('SIGINT');
+  private watchEarlyExit(proc: ChildProcess, hasDetector: () => boolean, reject: (reason: Error) => void): () => void {
+    // 'close' means the process has ended and all its output is consumed,
+    // so a pending detector can never match after that
+    const closeHandler = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (hasDetector()) {
+        reject(
+          new Error(
+            `Process ended with exitcode ${code}, signal ${signal} before its start was detected (cmd: '${this.rep}')`,
+          ),
+        );
+      }
+    };
+    const errorHandler = () => {
+      if (proc.pid === undefined) {
+        proc.off('close', closeHandler);
+      }
+    };
+    proc.once('close', closeHandler);
+    // spawn failures are reported by the error handler
+    proc.once('error', errorHandler);
+    return () => {
+      proc.off('close', closeHandler);
+      proc.off('error', errorHandler);
+    };
+  }
+
+  private scheduleStartTimers(
+    args: {startDelay: number; timeoutMs: number | boolean | null},
+    hasDetector: boolean,
+    onDelay: () => void,
+    onTimeout: () => void,
+  ): () => void {
+    const startDelayTimer = hasDetector ? null : setTimeout(onDelay, args.startDelay);
+    const startTimeoutTimer =
+      typeof args.timeoutMs === 'number' || (args.timeoutMs as any) instanceof Number
+        ? setTimeout(onTimeout, Number(args.timeoutMs))
+        : null;
+    return () => {
+      if (startDelayTimer) {
+        clearTimeout(startDelayTimer);
+      }
+      if (startTimeoutTimer) {
+        clearTimeout(startTimeoutTimer);
+      }
+    };
+  }
+
+  private attachErrorHandler(proc: ChildProcess, reject: (reason: Error) => void): void {
+    proc.on('error', async (err: NodeJS.ErrnoException) => {
+      // Only treat errors before spawn succeeded (no pid) as spawn failures.
+      // Post-spawn errors (e.g. EPERM from kill()) must not re-enter kill() or
+      // strip exit listeners from a still-running child.
+      if (proc.pid !== undefined) {
+        if (err.code === 'ABORT_ERR') {
+          reject(err);
+        }
+        return;
+      }
+
+      proc.removeAllListeners('exit');
+      proc.kill('SIGINT');
 
       let error = err;
       if (error.code === 'ENOENT') {
@@ -336,8 +393,10 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
       }
       reject(error);
 
-      this.proc?.unref();
-      this.proc = null;
+      proc.unref();
+      if (this.proc === proc) {
+        this.proc = null;
+      }
     });
   }
 
