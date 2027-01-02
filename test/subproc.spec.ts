@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import {describe, it, beforeEach, afterEach} from 'node:test';
 import {fileURLToPath} from 'node:url';
@@ -167,6 +168,53 @@ describe('SubProcess', function () {
       const start = Date.now();
       await assert.rejects(s.start(sd, 30000), /before its start was detected/i);
       assert.ok(Date.now() - start < 10000);
+    });
+    it('should reject with ENOENT even with start(0) and cwd when fs.stat is slow', async function (t) {
+      let resolveStat!: (value: any) => void;
+      const statPromise = new Promise<any>((resolve) => {
+        resolveStat = resolve;
+      });
+      t.mock.method(fs, 'stat', () => statPromise);
+
+      s = new SubProcess('blargimarg', [], {cwd: __dirname});
+      const startPromise = s.start(0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      resolveStat({isDirectory: () => true});
+
+      await assert.rejects(startPromise, (err: NodeJS.ErrnoException) => {
+        assert.strictEqual(err.code, 'ENOENT');
+        assert.match(err.message, /not found/i);
+        return true;
+      });
+      assert.strictEqual(s.isRunning, false);
+    });
+    it('should reject with ENOENT instead of start timeout when fs.stat outlasts timeoutMs', async function (t) {
+      let rejectStat!: (reason: Error) => void;
+      const statPromise = new Promise<any>((_resolve, reject) => {
+        rejectStat = reject;
+      });
+      t.mock.method(fs, 'stat', () => statPromise);
+
+      s = new SubProcess('blargimarg', [], {cwd: path.join(__dirname, 'missing-cwd')});
+      const startPromise = s.start(() => false, 10);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      rejectStat(Object.assign(new Error('ENOENT'), {code: 'ENOENT'}));
+
+      await assert.rejects(startPromise, (err: NodeJS.ErrnoException) => {
+        assert.strictEqual(err.code, 'ENOENT');
+        assert.match(err.message, /working directory.*does not exist/i);
+        return true;
+      });
+      assert.strictEqual(s.isRunning, false);
+    });
+    it('should not rewrite an ENOENT error thrown by a custom startDetector', async function () {
+      s = new SubProcess(process.execPath, ['-e', 'console.log("hi")']);
+      await assert.rejects(
+        s.start(() => {
+          throw Object.assign(new Error('detector enoent'), {code: 'ENOENT'});
+        }),
+        /detector enoent/,
+      );
     });
     const waitForOutput = (subproc: SubProcess, text: string) =>
       new Promise<void>((resolve) => {
