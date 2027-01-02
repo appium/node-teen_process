@@ -50,7 +50,9 @@
     "format:check": "oxfmt -c oxfmt.config.mjs --check .",
     "prepare": "npm run rebuild",
     "rebuild": "npm run clean && npm run build",
-    "test": "node --test --enable-source-maps --test-timeout=60000 \"./build/test/**/*.spec.js\""
+    "test": "node --test --enable-source-maps --test-timeout=60000 \"./build/test/**/*.spec.js\"",
+    "pretest:coverage": "npm run build",
+    "test:coverage": "node --test --enable-source-maps --test-timeout=60000 --experimental-test-coverage \"--test-coverage-include=lib/**\" \"--test-coverage-include=build/lib/**\" \"./build/test/**/*.spec.js\""
   },
   "dependencies": {
     "shell-quote": "^1.12.0"
