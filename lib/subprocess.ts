@@ -121,48 +121,59 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
     let detector = args.detector;
     args.detector = null;
     const disposers: Array<() => void> = [];
+    const spawnErrorRef: {current: NodeJS.ErrnoException | null} = {current: null};
 
-    return await new Promise<void>((resolve, reject) => {
-      const spawned = spawn(this.cmd, this.args, this.opts);
-      this.proc = spawned;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const spawned = spawn(this.cmd, this.args, this.opts);
+        this.proc = spawned;
 
-      this.attachErrorHandler(spawned, reject);
-      this.attachOutputHandlers((stdout, stderr) => {
-        try {
-          if (detector && detector(stdout, stderr)) {
+        this.attachErrorHandler(spawned, (err) => {
+          spawnErrorRef.current = err;
+          reject(err);
+        });
+        this.attachOutputHandlers((stdout, stderr) => {
+          try {
+            if (detector && detector(stdout, stderr)) {
+              detector = null;
+              resolve();
+            }
+          } catch (e) {
             detector = null;
-            resolve();
+            reject(e as Error);
           }
-        } catch (e) {
-          detector = null;
-          reject(e as Error);
+
+          this.emit('output', stdout, stderr);
+        });
+        this.attachExitHandler();
+
+        disposers.push(this.watchEarlyExit(spawned, () => Boolean(detector), reject));
+        disposers.push(
+          this.scheduleStartTimers(
+            args,
+            Boolean(detector),
+            () => resolve(),
+            () => {
+              detector = null;
+              reject(new Error(`The process did not start within ${args.timeoutMs}ms (cmd: '${this.rep}')`));
+            },
+          ),
+        );
+      }).finally(() => {
+        detector = null;
+        for (const dispose of disposers) {
+          dispose();
         }
-
-        this.emit('output', stdout, stderr);
+        if (args.detach && this.proc) {
+          this.proc.unref();
+        }
       });
-      this.attachExitHandler();
-
-      disposers.push(this.watchEarlyExit(spawned, () => Boolean(detector), reject));
-      disposers.push(
-        this.scheduleStartTimers(
-          args,
-          Boolean(detector),
-          () => resolve(),
-          () => {
-            detector = null;
-            reject(new Error(`The process did not start within ${args.timeoutMs}ms (cmd: '${this.rep}')`));
-          },
-        ),
-      );
-    }).finally(() => {
-      detector = null;
-      for (const dispose of disposers) {
-        dispose();
+    } catch (err) {
+      if (spawnErrorRef.current && err === spawnErrorRef.current && spawnErrorRef.current.code === 'ENOENT') {
+        throw await formatEnoent(spawnErrorRef.current, this.cmd, this.opts?.cwd?.toString());
       }
-      if (args.detach && this.proc) {
-        this.proc.unref();
-      }
-    });
+      throw err;
+    }
   }
 
   /**
@@ -372,8 +383,8 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
     };
   }
 
-  private attachErrorHandler(proc: ChildProcess, reject: (reason: Error) => void): void {
-    proc.on('error', async (err: NodeJS.ErrnoException) => {
+  private attachErrorHandler(proc: ChildProcess, reject: (reason: NodeJS.ErrnoException) => void): void {
+    proc.on('error', (err: NodeJS.ErrnoException) => {
       // Only treat errors before spawn succeeded (no pid) as spawn failures.
       // Post-spawn errors (e.g. EPERM from kill()) must not re-enter kill() or
       // strip exit listeners from a still-running child.
@@ -386,17 +397,12 @@ export class SubProcess<TSubProcessOptions extends SubProcessOptions = SubProces
 
       proc.removeAllListeners('exit');
       proc.kill('SIGINT');
-
-      let error = err;
-      if (error.code === 'ENOENT') {
-        error = await formatEnoent(error, this.cmd, this.opts?.cwd?.toString());
-      }
-      reject(error);
-
       proc.unref();
       if (this.proc === proc) {
         this.proc = null;
       }
+      // Reject synchronously so start timers cannot win while formatEnoent() checks cwd.
+      reject(err);
     });
   }
 
