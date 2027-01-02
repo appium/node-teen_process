@@ -70,10 +70,19 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
     const proc = spawn(cmd, args, spawnOpts);
     const stdoutBuffer = new CircularBuffer(opts.maxStdoutBufferSize);
     const stderrBuffer = new CircularBuffer(opts.maxStderrBufferSize);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fail = (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    };
+    const succeed = (result: TeenProcessExecResult<BufferProp<T>>) => {
+      clearTimeout(timer);
+      resolve(result);
+    };
     // Reject immediately so 'close' cannot win while we look up the working directory.
-    proc.on('error', reject);
-    attachOutput(proc, 'stdout', stdoutBuffer, opts, reject);
-    attachOutput(proc, 'stderr', stderrBuffer, opts, reject);
+    proc.on('error', fail);
+    attachOutput(proc, 'stdout', stdoutBuffer, opts, fail);
+    attachOutput(proc, 'stderr', stderrBuffer, opts, fail);
 
     function getStdio() {
       return {
@@ -82,20 +91,19 @@ export async function exec<T extends TeenProcessExecOptions = TeenProcessExecOpt
       };
     }
 
-    const timer = startTimeout(proc, opts, () => {
-      reject(createExecError(`Command '${rep}' timed out after ${opts.timeout}ms`, getStdio(), null));
+    timer = startTimeout(proc, opts, () => {
+      fail(createExecError(`Command '${rep}' timed out after ${opts.timeout}ms`, getStdio(), null));
     });
     proc.on('close', (code: number | null) => {
-      clearTimeout(timer);
       const output = getStdio();
       if (code === 0) {
-        resolve({...output, code} as TeenProcessExecResult<BufferProp<T>>);
+        succeed({...output, code} as TeenProcessExecResult<BufferProp<T>>);
       } else {
-        reject(createExecError(`Command '${rep}' exited with code ${code}`, output, code));
+        fail(createExecError(`Command '${rep}' exited with code ${code}`, output, code));
       }
     });
 
-    handleStdin(proc.stdin, opts.input, reject);
+    handleStdin(proc.stdin, opts.input, fail);
   }).catch(async (err: NodeJS.ErrnoException) => {
     if (err.code === 'ENOENT') {
       throw await formatEnoent(err, cmd, opts.cwd?.toString());

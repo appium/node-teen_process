@@ -180,6 +180,38 @@ describe('exec', function () {
     assert.ok(err.message.includes(cmd));
   });
 
+  it('clears the timeout timer on spawn ENOENT so the event loop can exit', async function () {
+    const script = `
+      import assert from 'node:assert/strict';
+      import {exec} from './build/lib/index.js';
+      await assert.rejects(exec('doesnoteexist', [], {timeout: 60000}), {code: 'ENOENT'});
+    `;
+    const {code} = await exec(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve(__dirname, '../..'),
+      timeout: 5000,
+    });
+    assert.strictEqual(code, 0);
+  });
+
+  it('clears the timeout timer when aborted via AbortSignal', async function () {
+    const script = `
+      import assert from 'node:assert/strict';
+      import {exec} from './build/lib/index.js';
+      await assert.rejects(
+        exec(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+          timeout: 60000,
+          signal: AbortSignal.timeout(50),
+        }),
+        {name: 'AbortError'},
+      );
+    `;
+    const {code} = await exec(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve(__dirname, '../..'),
+      timeout: 5000,
+    });
+    assert.strictEqual(code, 0);
+  });
+
   it('should allow large amounts of output', {timeout: 24000}, async function () {
     const {stdout} = await exec(await getFixture('bigbuffer.js'));
     assert.ok(stdout.length > 512 * 1024);
